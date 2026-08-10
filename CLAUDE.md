@@ -97,7 +97,7 @@ Client → gateway:8000 → catalog:8001
 
 ### 공통 모듈 패턴 (3개 서비스 동일 구조)
 
-각 서비스는 동일한 5개 공통 모듈을 가진다:
+각 서비스는 동일한 6개 공통 모듈을 가진다:
 
 | 파일 | 역할 |
 |---|---|
@@ -105,6 +105,7 @@ Client → gateway:8000 → catalog:8001
 | `telemetry.py` | OTel SDK 초기화. `FastAPIInstrumentor` + `HTTPXClientInstrumentor` 자동 계측 |
 | `logging_config.py` | structlog JSON 포맷. 모든 로그에 `trace_id`/`span_id` 자동 삽입 |
 | `middleware.py` | `CorrelationIdMiddleware` (X-Request-ID 생성/전파) + `AccessLogMiddleware` |
+| `metrics.py` | Prometheus 메트릭 정의 + exemplar 첨부, `/metrics` 노출 (OpenMetrics 협상) |
 | `routes/health.py` | `/health` (liveness), `/ready` (readiness) |
 
 `main.py`에서 미들웨어 등록 순서: `add_middleware(AccessLog)` → `add_middleware(CorrelationId)`. Starlette에서 나중에 추가된 미들웨어가 먼저 실행되므로 CorrelationId가 요청 최외부에서 동작한다.
@@ -121,11 +122,30 @@ CI 워크플로우(`prod-{gateway,catalog,order}.yml`)도 이 파일을 읽어 �
 
 앱은 3가지만 담당하고, 수집/시각화 인프라는 gitops/terraform 레포에서 처리:
 
-1. **메트릭**: `prometheus-fastapi-instrumentator` → `/metrics` 엔드포인트 (Prometheus 스크레이프)
+1. **메트릭**: `prometheus-fastapi-instrumentator` → `/metrics` 엔드포인트 (Prometheus 스크레이프). exemplar 첨부는 `app/metrics.py`에서 직접 구현
 2. **트레이싱**: OTel SDK → OTLP gRPC → `OTLP_ENDPOINT` 환경변수로 OTel Collector 주소 주입
 3. **로그**: structlog JSON → stdout. `trace_id` 포함으로 Loki-Tempo 연계 가능
 
 OTel Resource 태그에 `service.name`, `service.version` 포함 → Grafana Tempo에서 release_version별 필터 가능.
+
+#### Exemplar (Metrics → Trace)
+
+`http_requests_total`, `http_request_duration_seconds`, `http_request_duration_highr_seconds`에 요청의 `trace_id`가 exemplar로 붙는다. Grafana 지연 그래프의 점을 눌러 그 요청을 만든 실제 트레이스로 이동하는 용도다.
+
+라이브러리 기본 동작으로는 안 되는 부분이 두 개 있어서 `app/metrics.py`에서 직접 처리한다:
+
+- `prometheus_fastapi_instrumentator.metrics.default()`는 `observe()`에 exemplar를 넘기지 않는다 → 동일한 메트릭 이름/라벨/버킷을 유지한 `http_metrics()`를 `Instrumentator().add()`로 등록
+- `Instrumentator().expose()`는 `text/plain` 포맷만 내보내는데 exemplar는 OpenMetrics 포맷에서만 표현된다 → `expose_metrics()`가 Accept 헤더를 보고 포맷을 고름
+
+```bash
+# exemplar는 OpenMetrics로 요청해야 보인다 (text/plain으로는 0개가 정상)
+curl -s -H 'Accept: application/openmetrics-text' localhost:8001/metrics | grep trace_id
+# http_request_duration_seconds_bucket{handler="/api/v1/products",le="0.1",method="GET"} 1.0 # {trace_id="205261a0..."} 0.0119 1786380462.42
+```
+
+스크레이프 쪽(Prometheus/Grafana Agent)에서 exemplar 수집이 켜져 있어야 하고, Mimir는 `limits.max_global_exemplars_per_user` 기본값이 0이라 그대로 두면 받은 exemplar를 버린다. Grafana 데이터소스에는 `exemplarTraceIdDestinations`로 `trace_id` → Tempo 매핑이 필요하다 (gitops/terraform 레포 담당).
+
+샘플링되지 않은 트레이스는 Tempo에 저장되지 않으므로 exemplar를 붙이지 않는다 (`_trace_exemplar()`의 `trace_flags.sampled` 확인).
 
 ### 인메모리 저장소
 

@@ -4,6 +4,7 @@ from .config import settings
 from .telemetry import init_telemetry
 from .logging_config import configure_logging
 from .middleware import CorrelationIdMiddleware, AccessLogMiddleware
+from .metrics import http_metrics, expose_metrics
 from .routes import health, orders
 
 configure_logging(settings.service_name, settings.release_version)
@@ -19,10 +20,14 @@ init_telemetry(app, settings.service_name, settings.release_version, settings.ot
 app.add_middleware(AccessLogMiddleware)
 app.add_middleware(CorrelationIdMiddleware)
 
+# 기본 메트릭 세트 대신 exemplar를 붙이는 http_metrics를 사용하고,
+# expose()도 OpenMetrics 협상을 하는 expose_metrics로 교체한다 (app/metrics.py 참고)
 Instrumentator(
     should_group_status_codes=False,
     excluded_handlers=["/health", "/ready", "/metrics"],
-).instrument(app).expose(app, endpoint="/metrics")
+).add(http_metrics).instrument(app)
+
+expose_metrics(app, endpoint="/metrics")
 
 app.include_router(health.router, tags=["probe"])
 app.include_router(orders.router, prefix="/api/v1/orders", tags=["orders"])
